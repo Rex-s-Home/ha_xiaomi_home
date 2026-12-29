@@ -262,6 +262,8 @@ class _MipsClient(ABC):
     MIPS_RECONNECT_INTERVAL_MAX: float = 600
     MIPS_FAILURE_WARNING_DELAY: float = 120
     MIPS_FAILURE_WARNING_INTERVAL: float = 1800
+    # A connection has to last this long to end an outage
+    MIPS_STABLE_DELAY: float = 60
     MIPS_SUB_PATCH: int = 300
     MIPS_SUB_INTERVAL: float = 1
     # A topic that failed this many times is retried at the slow interval
@@ -304,10 +306,14 @@ class _MipsClient(ABC):
     _mips_failure_since: Optional[float]
     _mips_failure_warned_at: Optional[float]
     _mips_failure_reason: Optional[str]
+    _mips_stable_timer: Optional[asyncio.TimerHandle] = None
     _mips_state_sub_map: dict[str, _MipsState]
     _mips_state_sub_map_lock: threading.Lock
     _mips_sub_pending_map: dict[str, int]
     _mips_sub_pending_timer: Optional[asyncio.TimerHandle]
+    # Set by deinit. A task that is still renewing the login while its entry
+    # is unloaded must not open a connection that nothing closes
+    _mips_closed: bool = False
 
     def __init__(
             self,
@@ -391,7 +397,7 @@ class _MipsClient(ABC):
     def connect(self, thread_name: Optional[str] = None) -> None:
         """mips connect."""
         # Start mips thread
-        if self._mips_thread:
+        if self._mips_thread or self._mips_closed:
             return
         self._internal_loop = asyncio.new_event_loop()
         self._mips_thread = threading.Thread(target=self.__mips_loop_thread)
@@ -431,6 +437,7 @@ class _MipsClient(ABC):
 
     @final
     def deinit(self) -> None:
+        self._mips_closed = True
         self.disconnect()
 
         self._logger = None
@@ -447,6 +454,7 @@ class _MipsClient(ABC):
 
     @final
     async def deinit_async(self) -> None:
+        self._mips_closed = True
         await self.disconnect_async()
 
         self._logger = None
@@ -618,6 +626,8 @@ class _MipsClient(ABC):
         NOTICE: Internal function, only mips threads are allowed to call
         """
         self.__thread_check()
+        # Do not subscribe a topic after this that still waits for its turn
+        self._mips_sub_pending_map.pop(topic, None)
         if not self._mqtt or not self._mqtt.is_connected():
             self.log_debug(f'mips unsub when not connected, {topic}')
             return
@@ -773,11 +783,15 @@ class _MipsClient(ABC):
         if not self._mqtt.is_connected():
             _LOGGER.error('__on_connect, but mqtt is disconnected')
             return
-        if self._mips_failure_warned_at is None:
-            log = (self.log_info if self._mips_failure_since is None
-                   else self.log_debug)
-            log(f'mips connect, {flags}, {reason}, {props}')
-        self.__reset_reconnect_time()
+        log = (self.log_info if self._mips_failure_since is None
+               else self.log_debug)
+        log(f'mips connect, {flags}, {reason}, {props}')
+        # A broker can accept every connection and close it a few seconds
+        # later. The next try still comes soon, but only a connection that
+        # lasts ends the outage, or this would go on without a warning
+        self._mips_reconnect_interval = 0
+        self._mips_stable_timer = self._internal_loop.call_later(
+            self.MIPS_STABLE_DELAY, self.__reset_reconnect_time)
         self._mqtt_state = True
         self._internal_loop.call_soon(
             self._on_mips_connect, reason, props)
@@ -821,6 +835,7 @@ class _MipsClient(ABC):
                 log = self.log_info
             log(f'mips disconnect, {reason}, {props}')
             self._mqtt_state = False
+            self.__cancel_stable_timer()
             if self._mqtt_timer:
                 self._mqtt_timer.cancel()
                 self._mqtt_timer = None
@@ -1052,6 +1067,7 @@ class _MipsClient(ABC):
 
     def __mips_disconnect(self) -> None:
         self._mips_reconnect_tag = False
+        self.__cancel_stable_timer()
         self._mips_failure_since = self._mips_failure_warned_at = None
         self._mips_failure_reason = None
         if self._mips_reconnect_timer:
@@ -1083,7 +1099,13 @@ class _MipsClient(ABC):
                 self.MIPS_RECONNECT_INTERVAL_MAX)
         return self._mips_reconnect_interval
 
+    def __cancel_stable_timer(self) -> None:
+        if self._mips_stable_timer:
+            self._mips_stable_timer.cancel()
+            self._mips_stable_timer = None
+
     def __reset_reconnect_time(self) -> None:
+        self._mips_stable_timer = None
         if self._mips_failure_warned_at is not None:
             self.log_info('mips connection recovered')
         self._mips_failure_since = self._mips_failure_warned_at = None
